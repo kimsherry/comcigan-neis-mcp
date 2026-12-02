@@ -70,6 +70,41 @@ function setSecurityHeaders(res: http.ServerResponse) {
   }
 }
 
+function readJsonBodyWithLimit(
+  req: http.IncomingMessage,
+  maxBytes: number,
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.destroy();
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (chunks.length === 0) {
+        resolve(undefined);
+        return;
+      }
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('INVALID_JSON'));
+      }
+    });
+
+    req.on('error', (err) => reject(err));
+  });
+}
+
 function getClientIp(req: http.IncomingMessage): string {
   if (TRUST_PROXY) {
     const cfIp = req.headers['cf-connecting-ip'];
@@ -120,25 +155,28 @@ const httpServer = http.createServer(async (req, res) => {
     }
   }
 
-  let receivedBytes = 0;
-  let payloadExceeded = false;
-  req.on('data', (chunk: Buffer) => {
-    receivedBytes += chunk.length;
-    if (receivedBytes > MAX_BODY_BYTES && !payloadExceeded) {
-      payloadExceeded = true;
-      if (!res.headersSent) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Payload Too Large' }));
-      }
-      req.destroy();
-    }
-  });
-
   if (EXPECTED_AUTH_HEADER) {
     const authHeader = req.headers.authorization || '';
     if (!safeTokenEqual(authHeader, EXPECTED_AUTH_HEADER)) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+  }
+
+  let parsedBody: unknown;
+  if (req.method === 'POST') {
+    try {
+      parsedBody = await readJsonBodyWithLimit(req, MAX_BODY_BYTES);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'PAYLOAD_TOO_LARGE') {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Payload Too Large' }));
+      } else {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Bad Request: Invalid JSON' }));
+      }
       return;
     }
   }
@@ -155,7 +193,7 @@ const httpServer = http.createServer(async (req, res) => {
 
   try {
     await server.connect(transport);
-    await transport.handleRequest(req, res);
+    await transport.handleRequest(req, res, parsedBody);
   } catch (err) {
     console.error('HTTP MCP request error:', err);
     if (!res.headersSent) {
