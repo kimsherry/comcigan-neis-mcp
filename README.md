@@ -11,7 +11,11 @@
 | `search_school` | 학교 이름으로 컴시간 학교 코드와 NEIS 학교 정보(교육청코드, 표준학교코드)를 동시 검색 |
 | `get_timetable` | 원하는 학년/반 및 날짜(`YYYY-MM-DD`, `today`, `tomorrow`, `week`)의 시간표와 변동 여부 조회 |
 | `get_academic_schedule` | NEIS Open API로 지정 기간(생략 시 이번 달)의 학사일정 조회 |
-| `get_daily_briefing` | 특정 날짜의 시간표와 학사일정을 한 번에 조회 |
+| `get_meal` | NEIS Open API로 원하는 날짜/기간의 급식(식단, 알레르기 해독·경고, 칼로리) 조회 |
+| `get_daily_briefing` | 특정 날짜의 시간표, 학사일정, 급식을 한 번에 조회 |
+| `get_timetable_changes` | 이번 주 전체 시간표에서 변경된 수업만 모아 조회 |
+| `find_subject_schedule` | 과목명 또는 교사 이름으로 이번 주 수업 요일·교시 검색 |
+| `get_upcoming_events` | 다가오는 시험, 방학, 휴업일 등 학사일정 D-Day 조회 |
 
 ---
 
@@ -31,6 +35,7 @@ npm run build
 | `DEFAULT_SCHOOL` | 기본 학교명 (설정 시 질문마다 학교명을 입력하지 않아도 됨) | - |
 | `DEFAULT_GRADE` | 기본 학년 | - |
 | `DEFAULT_CLASS` | 기본 반 | - |
+| `DEFAULT_ALLERGIES` | 기본 주의 알레르기 목록 (쉼표 구분, 예: `새우,우유`) | - |
 | `NEIS_API_KEY` | [나이스 교육정보 개방 포털](https://open.neis.go.kr) 무료 API 키 | - |
 | `PORT` | HTTP 모드 실행 시 포트 | `3000` |
 | `HOST` | HTTP 모드 바인딩 주소 | `0.0.0.0` |

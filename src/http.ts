@@ -6,10 +6,15 @@ import { createMcpServer } from './server.js';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN?.trim() || '';
+const EXPECTED_AUTH_HEADER = AUTH_TOKEN ? `Bearer ${AUTH_TOKEN}` : '';
 const MCP_PATH = normalizePath(process.env.MCP_PATH?.trim() || '/mcp');
 const CORS_ORIGIN = process.env.MCP_CORS_ORIGIN?.trim() || '';
-const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX || 60); // 분당 최대 요청 수
+const TRUST_PROXY = process.env.TRUST_PROXY === 'true';
+const rawRateLimit = Number(process.env.RATE_LIMIT_MAX || 60);
+const RATE_LIMIT_MAX =
+  Number.isFinite(rawRateLimit) && rawRateLimit > 0 ? rawRateLimit : 60;
 const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_BUCKET_MAX_KEYS = 5_000;
 const MAX_BODY_BYTES = 1024 * 1024; // 1MB
 
 function normalizePath(p: string): string {
@@ -32,6 +37,10 @@ function isRateLimited(clientIp: string): boolean {
   const now = Date.now();
   const entry = rateBucket.get(clientIp);
   if (!entry || now > entry.resetAt) {
+    if (rateBucket.size >= RATE_BUCKET_MAX_KEYS) {
+      const oldestKey = rateBucket.keys().next().value;
+      if (oldestKey) rateBucket.delete(oldestKey);
+    }
     rateBucket.set(clientIp, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
     return false;
   }
@@ -62,10 +71,12 @@ function setSecurityHeaders(res: http.ServerResponse) {
 }
 
 function getClientIp(req: http.IncomingMessage): string {
-  const cfIp = req.headers['cf-connecting-ip'];
-  if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  if (TRUST_PROXY) {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  }
   return req.socket.remoteAddress || 'unknown';
 }
 
@@ -99,17 +110,33 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
-  const contentLength = Number(req.headers['content-length'] || 0);
-  if (contentLength > MAX_BODY_BYTES) {
-    res.writeHead(413, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Payload Too Large' }));
-    return;
+  const rawContentLength = req.headers['content-length'];
+  if (rawContentLength !== undefined) {
+    const contentLength = Number(rawContentLength);
+    if (!Number.isFinite(contentLength) || contentLength < 0 || contentLength > MAX_BODY_BYTES) {
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Payload Too Large' }));
+      return;
+    }
   }
 
-  if (AUTH_TOKEN) {
+  let receivedBytes = 0;
+  let payloadExceeded = false;
+  req.on('data', (chunk: Buffer) => {
+    receivedBytes += chunk.length;
+    if (receivedBytes > MAX_BODY_BYTES && !payloadExceeded) {
+      payloadExceeded = true;
+      if (!res.headersSent) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Payload Too Large' }));
+      }
+      req.destroy();
+    }
+  });
+
+  if (EXPECTED_AUTH_HEADER) {
     const authHeader = req.headers.authorization || '';
-    const expected = `Bearer ${AUTH_TOKEN}`;
-    if (!safeTokenEqual(authHeader, expected)) {
+    if (!safeTokenEqual(authHeader, EXPECTED_AUTH_HEADER)) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unauthorized' }));
       return;

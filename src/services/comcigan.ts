@@ -60,7 +60,7 @@ export function resolveKstDate(dateInput?: string): {
       timeZone: 'Asia/Seoul',
     }).format(now);
     targetDate = new Date(`${kstStr}T00:00:00+09:00`);
-    targetDate.setDate(targetDate.getDate() + 1);
+    targetDate = new Date(targetDate.getTime() + 86_400_000);
   } else {
     const normalized = dateInput.replace(/\./g, '-').trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
@@ -71,6 +71,12 @@ export function resolveKstDate(dateInput?: string): {
     targetDate = new Date(`${normalized}T00:00:00+09:00`);
     if (Number.isNaN(targetDate.getTime())) {
       throw new Error(`유효하지 않은 날짜입니다: "${dateInput}"`);
+    }
+    const roundTrip = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Seoul',
+    }).format(targetDate);
+    if (roundTrip !== normalized) {
+      throw new Error(`존재하지 않는 날짜입니다: "${dateInput}"`);
     }
   }
 
@@ -127,14 +133,108 @@ interface ComciganRuntime {
 
 let cachedRuntime: ComciganRuntime | null = null;
 let runtimeLoadedAt = 0;
+let runtimeInitPromise: Promise<ComciganRuntime> | null = null;
+let runtimeLock: Promise<unknown> = Promise.resolve();
 const RUNTIME_TTL_MS = 1000 * 60 * 10; // 10분
+const FETCH_TIMEOUT_MS = 10_000;
 
 interface CachedSchoolData {
   data: Record<string, unknown>;
   fetchedAt: number;
 }
-const schoolDataCache = new Map<number, CachedSchoolData>();
-const SCHOOL_CACHE_TTL_MS = 1000 * 60 * 5; // 5분
+interface CachedParsedTimetable {
+  classTimes: string[];
+  parsed: Record<number, TimetablePeriod[]>;
+  fetchedAt: number;
+}
+interface CachedSchoolSearch {
+  schools: ComciganSchool[];
+  fetchedAt: number;
+}
+
+const schoolDataCache = new Map<string, CachedSchoolData>();
+const parsedTimetableCache = new Map<string, CachedParsedTimetable>();
+const schoolSearchCache = new Map<string, CachedSchoolSearch>();
+const SCHOOL_CACHE_TTL_MS = 1000 * 60 * 5; // 5분 (파싱 결과 캐시)
+const RAW_SCHOOL_DATA_TTL_MS = 1000 * 60; // 1분 (대용량 전교 원본 JSON 캐시)
+const SCHOOL_SEARCH_TTL_MS = 1000 * 60 * 30; // 30분
+const SCHOOL_CACHE_MAX_SIZE = 100;
+const RAW_DATA_CACHE_MAX_SIZE = 10;
+
+function invalidateRuntimeCache() {
+  cachedRuntime = null;
+  runtimeLoadedAt = 0;
+  schoolDataCache.clear();
+  parsedTimetableCache.clear();
+}
+
+function setBoundedCache<V extends { fetchedAt: number }>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  ttlMs: number,
+  maxSize = SCHOOL_CACHE_MAX_SIZE,
+) {
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (now - v.fetchedAt >= ttlMs) {
+      map.delete(k);
+    }
+  }
+  if (map.size >= maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
+function runExclusive<T>(task: () => Promise<T>): Promise<T> {
+  const next = runtimeLock.then(task, task);
+  runtimeLock = next.catch(() => {});
+  return next;
+}
+
+async function withRuntimeRetry<T>(
+  fn: (runtime: ComciganRuntime) => Promise<T>,
+): Promise<T> {
+  return runExclusive(async () => {
+    const runtime = await initRuntime();
+    try {
+      return await fn(runtime);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isSessionOrTokenError =
+        msg.includes('HOUR_TOKEN_REQUIRED') ||
+        msg.includes('HTTP 403') ||
+        msg.includes('비정상') ||
+        msg.includes('새로고침');
+      if (!isSessionOrTokenError) {
+        throw err;
+      }
+      invalidateRuntimeCache();
+      const freshRuntime = await initRuntime(true);
+      return fn(freshRuntime);
+    }
+  });
+}
+
+/**
+ * KST 날짜(YYYY-MM-DD)가 이번 주(1) 또는 다음 주(2)인지 주차 인덱스를 계산합니다.
+ */
+export function getWeekIndexForDate(targetDateStr: string): number {
+  const todayStr = resolveKstDate('today').dateStr;
+  const toMondayMs = (dateStr: string): number => {
+    const d = new Date(`${dateStr}T00:00:00Z`);
+    const day = d.getUTCDay(); // 0=일..6=토
+    const diffToMon = day === 0 ? -6 : 1 - day;
+    d.setUTCDate(d.getUTCDate() + diffToMon);
+    return d.getTime();
+  };
+  const diffWeeks = Math.round(
+    (toMondayMs(targetDateStr) - toMondayMs(todayStr)) / (7 * 86_400_000),
+  );
+  return diffWeeks + 1;
+}
 
 function decodeObfuscatedScripts(rawScript: string): string[] {
   const outputs: string[] = [];
@@ -166,19 +266,28 @@ async function initRuntime(forceRefresh = false): Promise<ComciganRuntime> {
   if (!forceRefresh && cachedRuntime && now - runtimeLoadedAt < RUNTIME_TTL_MS) {
     return cachedRuntime;
   }
-
-  const hostRes = await fetch(COMCIGAN_HOST);
-  if (!hostRes.ok) {
-    throw new Error(`컴시간학생.kr 접속 실패: HTTP ${hostRes.status}`);
-  }
-  const hostHtml = await hostRes.text();
-  const frameMatch = hostHtml.match(/<frame[^>]*src=["']([^"']+)["']/i);
-  if (!frameMatch) {
-    throw new Error('컴시간학생.kr에서 프레임 주소를 찾을 수 없습니다.');
+  if (runtimeInitPromise && !forceRefresh) {
+    return runtimeInitPromise;
   }
 
-  const pageUrl = new URL(frameMatch[1], COMCIGAN_HOST).toString();
-  const pageRes = await fetch(pageUrl);
+  runtimeInitPromise = (async () => {
+    try {
+      const hostRes = await fetch(COMCIGAN_HOST, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!hostRes.ok) {
+        throw new Error(`컴시간학생.kr 접속 실패: HTTP ${hostRes.status}`);
+      }
+      const hostHtml = await hostRes.text();
+      const frameMatch = hostHtml.match(/<frame[^>]*src=["']([^"']+)["']/i);
+      if (!frameMatch) {
+        throw new Error('컴시간학생.kr에서 프레임 주소를 찾을 수 없습니다.');
+      }
+
+      const pageUrl = new URL(frameMatch[1], COMCIGAN_HOST).toString();
+      const pageRes = await fetch(pageUrl, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
   if (!pageRes.ok) {
     throw new Error(`컴시간 시간표 페이지 접속 실패: HTTP ${pageRes.status}`);
   }
@@ -291,6 +400,7 @@ async function initRuntime(forceRefresh = false): Promise<ComciganRuntime> {
         method: opts.method || 'GET',
         headers,
         body: opts.method?.toUpperCase() === 'POST' ? opts.data : undefined,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       const text = await res.text();
       if (!res.ok) {
@@ -368,8 +478,15 @@ async function initRuntime(forceRefresh = false): Promise<ComciganRuntime> {
 
   cachedRuntime = runtime;
   schoolDataCache.clear();
+  parsedTimetableCache.clear();
   runtimeLoadedAt = now;
   return runtime;
+    } finally {
+      runtimeInitPromise = null;
+    }
+  })();
+
+  return runtimeInitPromise;
 }
 
 async function flushPending(runtime: ComciganRuntime) {
@@ -422,22 +539,38 @@ async function runSchoolSearch(
 export async function searchComciganSchools(
   keyword: string,
 ): Promise<ComciganSchool[]> {
-  const runtime = await initRuntime();
-  let schools = await runSchoolSearch(runtime, keyword);
+  const normalized = keyword.trim();
+  const cached = schoolSearchCache.get(normalized);
+  if (cached && Date.now() - cached.fetchedAt < SCHOOL_SEARCH_TTL_MS) {
+    return cached.schools;
+  }
 
-  // "서울고등학교" 등으로 검색이 안 될 때 "서울고" 등으로 자동 재검색
-  if (schools.length === 0) {
-    const shortened = keyword.replace(/(고등학교|중학교|초등학교)$/, (m) => m[0]);
-    if (shortened !== keyword && shortened.length >= 2) {
-      schools = await runSchoolSearch(runtime, shortened);
+  return withRuntimeRetry(async (runtime) => {
+    let schools = await runSchoolSearch(runtime, normalized);
+
+    // "서울고등학교" 등으로 검색이 안 될 때 "서울고" 등으로 자동 재검색
+    if (schools.length === 0) {
+      const shortened = normalized.replace(
+        /(고등학교|중학교|초등학교)$/,
+        (m) => m[0],
+      );
+      if (shortened !== normalized && shortened.length >= 2) {
+        schools = await runSchoolSearch(runtime, shortened);
+      }
     }
-  }
 
-  if (schools.length === 0) {
-    throw new Error(`컴시간에서 "${keyword}" 학교를 찾을 수 없습니다.`);
-  }
+    if (schools.length === 0) {
+      throw new Error(`컴시간에서 "${keyword}" 학교를 찾을 수 없습니다.`);
+    }
 
-  return schools;
+    setBoundedCache(
+      schoolSearchCache,
+      normalized,
+      { schools, fetchedAt: Date.now() },
+      SCHOOL_SEARCH_TTL_MS,
+    );
+    return schools;
+  });
 }
 
 async function resolveSchool(
@@ -465,9 +598,13 @@ async function loadSchoolTimetableData(
   schoolCode: number,
   weekIndex = 1,
 ): Promise<Record<string, unknown>> {
-  const cached = schoolDataCache.get(schoolCode);
-  if (cached && Date.now() - cached.fetchedAt < SCHOOL_CACHE_TTL_MS && weekIndex === 1) {
-    vm.runInContext(`${runtime.dataVar} = __cachedData`, Object.assign(runtime.context, { __cachedData: cached.data }));
+  const cacheKey = `${schoolCode}:${weekIndex}`;
+  const cached = schoolDataCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < RAW_SCHOOL_DATA_TTL_MS) {
+    vm.runInContext(
+      `${runtime.dataVar} = __cachedData`,
+      Object.assign(runtime.context, { __cachedData: cached.data }),
+    );
     return cached.data;
   }
 
@@ -476,18 +613,25 @@ async function loadSchoolTimetableData(
   vm.runInContext(callCode, runtime.context);
   await flushPending(runtime);
 
-  const data = vm.runInContext(runtime.dataVar, runtime.context) as Record<string, unknown>;
+  const data = vm.runInContext(runtime.dataVar, runtime.context) as Record<
+    string,
+    unknown
+  >;
   if (!data || typeof data !== 'object') {
     throw new Error('시간표 데이터를 불러오지 못했습니다.');
   }
 
-  if (weekIndex === 1) {
-    schoolDataCache.set(schoolCode, { data, fetchedAt: Date.now() });
-  }
+  setBoundedCache(
+    schoolDataCache,
+    cacheKey,
+    { data, fetchedAt: Date.now() },
+    RAW_SCHOOL_DATA_TTL_MS,
+    RAW_DATA_CACHE_MAX_SIZE,
+  );
   return data;
 }
 
-function parseTimetableHtml(
+export function parseTimetableHtml(
   tableHtml: string,
   classTimes: string[],
 ): Record<number, TimetablePeriod[]> {
@@ -512,11 +656,12 @@ function parseTimetableHtml(
         const $td = $(td);
         const changed = $td.hasClass('변경');
 
-        // <td>과목<br>교사</td> 형태 파싱
-        const htmlContent = ($td.html() || '').trim();
-        const parts = htmlContent
-          .split(/<br\s*\/?>/i)
-          .map((part) => cheerio.load(part).text().trim())
+        // <td>과목<br>교사</td> 형태 파싱 (단일 cheerio 인스턴스 재사용)
+        $td.find('br').replaceWith('\n');
+        const parts = $td
+          .text()
+          .split('\n')
+          .map((part) => part.trim())
           .filter(Boolean);
 
         const subject = parts[0] ?? '';
@@ -537,6 +682,57 @@ function parseTimetableHtml(
   return byWeekday;
 }
 
+function renderAndParseClassTimetable(
+  runtime: ComciganRuntime,
+  data: Record<string, unknown>,
+  grade: number,
+  classNum: number,
+): { classTimes: string[]; parsed: Record<number, TimetablePeriod[]> } {
+  const classTimes = Array.isArray(data[runtime.classTimesKey])
+    ? (data[runtime.classTimesKey] as string[])
+    : [];
+
+  const tableHtml = vm.runInContext(
+    `${runtime.renderFuncName}(${runtime.dataVar}, ${grade}, ${classNum})`,
+    runtime.context,
+  ) as string;
+
+  return {
+    classTimes,
+    parsed: parseTimetableHtml(tableHtml, classTimes),
+  };
+}
+
+async function getParsedClassTimetable(
+  schoolCode: number,
+  weekIndex: number,
+  grade: number,
+  classNum: number,
+): Promise<{ classTimes: string[]; parsed: Record<number, TimetablePeriod[]> }> {
+  const parsedKey = `${schoolCode}:${weekIndex}:${grade}:${classNum}`;
+  const cached = parsedTimetableCache.get(parsedKey);
+  if (cached && Date.now() - cached.fetchedAt < SCHOOL_CACHE_TTL_MS) {
+    return { classTimes: cached.classTimes, parsed: cached.parsed };
+  }
+
+  return withRuntimeRetry(async (runtime) => {
+    const data = await loadSchoolTimetableData(runtime, schoolCode, weekIndex);
+    const result = renderAndParseClassTimetable(
+      runtime,
+      data,
+      grade,
+      classNum,
+    );
+    setBoundedCache(
+      parsedTimetableCache,
+      parsedKey,
+      { ...result, fetchedAt: Date.now() },
+      SCHOOL_CACHE_TTL_MS,
+    );
+    return result;
+  });
+}
+
 export async function getDailyTimetable(params: {
   school: string | number;
   grade: number;
@@ -545,13 +741,8 @@ export async function getDailyTimetable(params: {
   regionHint?: string;
 }): Promise<DailyTimetableResult> {
   const { dateStr, dayOfWeek, weekdayName } = resolveKstDate(params.date);
-  const runtime = await initRuntime();
+  const weekIndex = getWeekIndexForDate(dateStr);
   const school = await resolveSchool(params.school, params.regionHint);
-  const data = await loadSchoolTimetableData(runtime, school.code, 1);
-
-  const classTimes = Array.isArray(data[runtime.classTimesKey])
-    ? (data[runtime.classTimesKey] as string[])
-    : [];
 
   if (dayOfWeek === 0 || dayOfWeek === 6) {
     return {
@@ -560,18 +751,31 @@ export async function getDailyTimetable(params: {
       classNum: params.classNum,
       date: dateStr,
       weekday: weekdayName,
-      classTimes,
+      classTimes: [],
       periods: [],
       note: `${weekdayName}요일(주말)에는 정규 수업 시간표가 없습니다.`,
     };
   }
 
-  const tableHtml = vm.runInContext(
-    `${runtime.renderFuncName}(${runtime.dataVar}, ${params.grade}, ${params.classNum})`,
-    runtime.context,
-  ) as string;
+  if (weekIndex < 1 || weekIndex > 2) {
+    return {
+      school,
+      grade: params.grade,
+      classNum: params.classNum,
+      date: dateStr,
+      weekday: weekdayName,
+      classTimes: [],
+      periods: [],
+      note: `컴시간학생.kr은 이번 주와 다음 주 시간표만 제공합니다. (${dateStr}은 조회 가능 주차를 벗어났습니다.)`,
+    };
+  }
 
-  const parsed = parseTimetableHtml(tableHtml, classTimes);
+  const { classTimes, parsed } = await getParsedClassTimetable(
+    school.code,
+    weekIndex,
+    params.grade,
+    params.classNum,
+  );
   const periods = parsed[dayOfWeek - 1] ?? [];
 
   return {
@@ -582,6 +786,9 @@ export async function getDailyTimetable(params: {
     weekday: weekdayName,
     classTimes,
     periods,
+    ...(weekIndex === 2 && periods.length === 0
+      ? { note: '다음 주 시간표가 아직 학교에서 등록되지 않았을 수 있습니다.' }
+      : {}),
   };
 }
 
@@ -591,20 +798,14 @@ export async function getWeeklyTimetable(params: {
   classNum: number;
   regionHint?: string;
 }): Promise<WeeklyTimetableResult> {
-  const runtime = await initRuntime();
   const school = await resolveSchool(params.school, params.regionHint);
-  const data = await loadSchoolTimetableData(runtime, school.code, 1);
+  const { classTimes, parsed } = await getParsedClassTimetable(
+    school.code,
+    1,
+    params.grade,
+    params.classNum,
+  );
 
-  const classTimes = Array.isArray(data[runtime.classTimesKey])
-    ? (data[runtime.classTimesKey] as string[])
-    : [];
-
-  const tableHtml = vm.runInContext(
-    `${runtime.renderFuncName}(${runtime.dataVar}, ${params.grade}, ${params.classNum})`,
-    runtime.context,
-  ) as string;
-
-  const parsed = parseTimetableHtml(tableHtml, classTimes);
   const labels = ['월', '화', '수', '목', '금'];
   const days: Record<string, TimetablePeriod[]> = {};
   for (let i = 0; i < 5; i++) {
@@ -617,5 +818,78 @@ export async function getWeeklyTimetable(params: {
     classNum: params.classNum,
     classTimes,
     days,
+  };
+}
+
+export interface TimetableMatch {
+  weekday: string;
+  period: number;
+  time: string | null;
+  subject: string;
+  teacher: string;
+  changed: boolean;
+}
+
+export function filterWeeklyPeriods(
+  days: Record<string, TimetablePeriod[]>,
+  predicate: (period: TimetablePeriod) => boolean,
+): TimetableMatch[] {
+  const matches: TimetableMatch[] = [];
+  for (const [weekday, periods] of Object.entries(days)) {
+    for (const p of periods) {
+      if (predicate(p)) {
+        matches.push({
+          weekday,
+          period: p.period,
+          time: p.time,
+          subject: p.subject,
+          teacher: p.teacher,
+          changed: p.changed,
+        });
+      }
+    }
+  }
+  return matches;
+}
+
+export async function getTimetableChanges(params: {
+  school: string | number;
+  grade: number;
+  classNum: number;
+  regionHint?: string;
+}) {
+  const weekly = await getWeeklyTimetable(params);
+  const changes = filterWeeklyPeriods(weekly.days, (p) => p.changed);
+  return {
+    school: weekly.school,
+    grade: weekly.grade,
+    classNum: weekly.classNum,
+    totalChanges: changes.length,
+    changes,
+  };
+}
+
+export async function findSubjectSchedule(params: {
+  school: string | number;
+  grade: number;
+  classNum: number;
+  query: string;
+  regionHint?: string;
+}) {
+  const weekly = await getWeeklyTimetable(params);
+  const q = params.query.trim().toLowerCase();
+  const matches = filterWeeklyPeriods(
+    weekly.days,
+    (p) =>
+      p.subject.toLowerCase().includes(q) ||
+      p.teacher.toLowerCase().includes(q),
+  );
+  return {
+    school: weekly.school,
+    grade: weekly.grade,
+    classNum: weekly.classNum,
+    query: params.query,
+    totalMatches: matches.length,
+    matches,
   };
 }
