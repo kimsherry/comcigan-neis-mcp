@@ -116,6 +116,8 @@ interface ComciganRuntime {
   cookies: string;
   context: vm.Context;
   renderFuncName: string;
+  dataVar: string;
+  classTimesKey: string;
   loadFuncName: string;
   loadPrefix: string;
   pendingFetches: Promise<void>[];
@@ -217,12 +219,21 @@ async function initRuntime(forceRefresh = false): Promise<ComciganRuntime> {
     throw new Error('시간표 조회 함수 시그니처를 찾을 수 없습니다.');
   }
 
+  // 시간표 자료를 담는 전역 변수명과 교시 시간 필드명은 페이지마다 난독화되어 바뀐다
+  const dataVarMatch = fullCode.match(/([A-Za-z0-9_$]+)\s*=\s*새자료\s*;/);
+  if (!dataVarMatch) {
+    throw new Error('시간표 자료 변수를 찾을 수 없습니다.');
+  }
+  const classTimesMatch = fullCode.match(/자료\.([A-Za-z0-9_$]+)\[교시-1\]/);
+
   const runtime: ComciganRuntime = {
     pageUrl,
     token,
     cookies,
     context: {} as vm.Context,
     renderFuncName: renderMatch[1],
+    dataVar: dataVarMatch[1],
+    classTimesKey: classTimesMatch?.[1] ?? '일과시간',
     loadFuncName: loadCallMatch[1],
     loadPrefix: loadCallMatch[2],
     pendingFetches: [],
@@ -317,7 +328,7 @@ async function initRuntime(forceRefresh = false): Promise<ComciganRuntime> {
     },
     storage: dummyStorage,
     H학교명단: {},
-    Yf37: {},
+    [runtime.dataVar]: {},
     $: mockJqueryFn,
     jQuery: mockJqueryFn,
     CryptoJS,
@@ -356,6 +367,7 @@ async function initRuntime(forceRefresh = false): Promise<ComciganRuntime> {
   );
 
   cachedRuntime = runtime;
+  schoolDataCache.clear();
   runtimeLoadedAt = now;
   return runtime;
 }
@@ -455,7 +467,7 @@ async function loadSchoolTimetableData(
 ): Promise<Record<string, unknown>> {
   const cached = schoolDataCache.get(schoolCode);
   if (cached && Date.now() - cached.fetchedAt < SCHOOL_CACHE_TTL_MS && weekIndex === 1) {
-    vm.runInContext('Yf37 = __cachedData', Object.assign(runtime.context, { __cachedData: cached.data }));
+    vm.runInContext(`${runtime.dataVar} = __cachedData`, Object.assign(runtime.context, { __cachedData: cached.data }));
     return cached.data;
   }
 
@@ -464,7 +476,7 @@ async function loadSchoolTimetableData(
   vm.runInContext(callCode, runtime.context);
   await flushPending(runtime);
 
-  const data = vm.runInContext('Yf37', runtime.context) as Record<string, unknown>;
+  const data = vm.runInContext(runtime.dataVar, runtime.context) as Record<string, unknown>;
   if (!data || typeof data !== 'object') {
     throw new Error('시간표 데이터를 불러오지 못했습니다.');
   }
@@ -537,8 +549,8 @@ export async function getDailyTimetable(params: {
   const school = await resolveSchool(params.school, params.regionHint);
   const data = await loadSchoolTimetableData(runtime, school.code, 1);
 
-  const classTimes = Array.isArray(data['일과시간'])
-    ? (data['일과시간'] as string[])
+  const classTimes = Array.isArray(data[runtime.classTimesKey])
+    ? (data[runtime.classTimesKey] as string[])
     : [];
 
   if (dayOfWeek === 0 || dayOfWeek === 6) {
@@ -555,7 +567,7 @@ export async function getDailyTimetable(params: {
   }
 
   const tableHtml = vm.runInContext(
-    `${runtime.renderFuncName}(Yf37, ${params.grade}, ${params.classNum})`,
+    `${runtime.renderFuncName}(${runtime.dataVar}, ${params.grade}, ${params.classNum})`,
     runtime.context,
   ) as string;
 
@@ -583,12 +595,12 @@ export async function getWeeklyTimetable(params: {
   const school = await resolveSchool(params.school, params.regionHint);
   const data = await loadSchoolTimetableData(runtime, school.code, 1);
 
-  const classTimes = Array.isArray(data['일과시간'])
-    ? (data['일과시간'] as string[])
+  const classTimes = Array.isArray(data[runtime.classTimesKey])
+    ? (data[runtime.classTimesKey] as string[])
     : [];
 
   const tableHtml = vm.runInContext(
-    `${runtime.renderFuncName}(Yf37, ${params.grade}, ${params.classNum})`,
+    `${runtime.renderFuncName}(${runtime.dataVar}, ${params.grade}, ${params.classNum})`,
     runtime.context,
   ) as string;
 
