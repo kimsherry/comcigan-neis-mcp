@@ -283,56 +283,6 @@ export function createMcpServer(): McpServer {
     'get_meal',
     {
       description:
-        '나이스(NEIS) Open API를 이용해 원하는 학교와 날짜(또는 기간)의 급식(식단, 칼로리)을 조회합니다.',
-      inputSchema: {
-        school: z
-          .string()
-          .optional()
-          .describe('학교 이름 (생략 시 DEFAULT_SCHOOL 사용)'),
-        date: z
-          .string()
-          .optional()
-          .describe(
-            '조회 시작 날짜 (YYYY-MM-DD, "today", "tomorrow". 기본값: today)',
-          ),
-        end_date: z
-          .string()
-          .optional()
-          .describe('기간 조회 시 종료일 (YYYY-MM-DD). 생략 시 date 하루만 조회'),
-        meal_type: z
-          .enum(['조식', '중식', '석식'])
-          .optional()
-          .describe('특정 식사만 조회할 때 선택 (조식, 중식, 석식)'),
-        region_hint: z.string().optional().describe('동명이교 구분용 지역명'),
-      },
-    },
-    async ({ school, date, end_date, meal_type, region_hint }) => {
-      try {
-        const resolvedSchool = getDefaultSchool(school);
-        const startDate = resolveKstDate(date ?? 'today').dateStr;
-        const endDate = end_date
-          ? resolveKstDate(end_date).dateStr
-          : startDate;
-
-        const meals = await getMeals({
-          schoolName: resolvedSchool,
-          startDate,
-          endDate,
-          mealType: meal_type,
-          regionHint: region_hint,
-        });
-
-        return textResult(meals);
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    'get_meal',
-    {
-      description:
         '나이스(NEIS) Open API를 이용해 원하는 학교와 날짜(또는 기간)의 급식(식단, 해독된 알레르기 정보, 피해야 할 메뉴 경고, 칼로리)을 조회합니다.',
       inputSchema: {
         school: z
